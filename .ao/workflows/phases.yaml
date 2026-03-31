@@ -1,0 +1,736 @@
+phases:
+  # ── Stage 1: Initialize batch record from production order ─────────────────
+  initialize-batch-record:
+    mode: command
+    directive: |
+      Initialize a batch record from the production order using Python.
+      Reads the production order from data/input/production_order.json,
+      extracts batch metadata, and scaffolds the batch record structure.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+    command:
+      program: python3
+      args:
+        - "-c"
+        - |
+          import json, os
+          from datetime import datetime
+
+          input_dir = "data/input"
+          output_dir = "data/output/batch_records"
+          os.makedirs(output_dir, exist_ok=True)
+          os.makedirs("data/output", exist_ok=True)
+
+          # Load production order (use sample if not present)
+          order_path = os.path.join(input_dir, "production_order.json")
+          if os.path.exists(order_path):
+              with open(order_path) as f:
+                  order = json.load(f)
+          else:
+              order = {
+                  "order_id": "PO-2026-0331",
+                  "product_code": "API-AMOX-500",
+                  "product_name": "Amoxicillin Trihydrate 500mg Capsules",
+                  "batch_number": "BN-2026-0331-001",
+                  "target_batch_size_kg": 100.0,
+                  "scheduled_start": datetime.now().isoformat(),
+                  "manufacturing_line": "LINE-A",
+                  "responsible_operator": "OP-042"
+              }
+
+          batch_number = order["batch_number"]
+
+          # Initialize batch record structure
+          batch_record = {
+              "batch_number": batch_number,
+              "product_code": order["product_code"],
+              "product_name": order["product_name"],
+              "order_id": order["order_id"],
+              "target_batch_size_kg": order["target_batch_size_kg"],
+              "manufacturing_line": order["manufacturing_line"],
+              "responsible_operator": order["responsible_operator"],
+              "initiated_at": datetime.now().isoformat(),
+              "status": "in-progress",
+              "steps": [],
+              "raw_materials": [],
+              "equipment": [],
+              "qc_checks": [],
+              "deviations": [],
+              "yield_data": {}
+          }
+
+          out_path = os.path.join(output_dir, f"{batch_number}_BMR.json")
+          with open(out_path, "w") as f:
+              json.dump(batch_record, f, indent=2)
+
+          # Append to batch log
+          log_entry = {
+              "timestamp": datetime.now().isoformat(),
+              "event": "batch_initiated",
+              "batch_number": batch_number,
+              "product_code": order["product_code"],
+              "status": "in-progress"
+          }
+          with open("data/output/batch_log.jsonl", "a") as f:
+              f.write(json.dumps(log_entry) + "\n")
+
+          print(f"Batch record initialized: {batch_number}")
+          print(f"Written to: {out_path}")
+      cwd_mode: project_root
+      timeout_secs: 30
+
+  # ── Stage 2: Generate manufacturing instructions from MBR template ─────────
+  generate-manufacturing-steps:
+    mode: agent
+    agent: batch-initiator
+    directive: |
+      Read the initialized batch record from data/output/batch_records/.
+      Find the most recent *_BMR.json file (check batch_log.jsonl for the latest batch).
+
+      Load or simulate a master batch record template for the product code.
+      If data/reference/mbr_templates/<product_code>_MBR.json exists, use it.
+      Otherwise, generate a realistic template for the product.
+
+      Generate complete step-by-step manufacturing instructions:
+      1. Dispensing and weighing of raw materials (with tolerances per spec)
+      2. Granulation or blending steps with critical parameters (speed, time, temperature)
+      3. In-process testing checkpoints (CCPs) at each critical stage
+      4. Compression or filling operations with equipment setup parameters
+      5. Coating or encapsulation steps (if applicable)
+      6. Intermediate and final sampling requirements
+      7. Packaging and labeling steps
+
+      For each step include:
+      - step_id (sequential S001, S002, ...)
+      - description
+      - is_ccp (true/false)
+      - acceptance_criteria (if CCP)
+      - equipment_required
+      - expected_duration_mins
+      - operator_required
+      - status: "pending"
+
+      Update the BMR file with the complete steps array.
+      Also create data/reference/mbr_templates/ if needed and save the template there.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ── Stage 3: Capture in-process QC checks ──────────────────────────────────
+  capture-qc-checks:
+    mode: command
+    directive: |
+      Simulate or read in-process QC check results at each Critical Control Point.
+      In production this would read from LIMS (Laboratory Information Management System).
+    capabilities:
+      mutates_state: true
+      writes_files: true
+    command:
+      program: python3
+      args:
+        - "-c"
+        - |
+          import json, os, glob, random
+          from datetime import datetime
+
+          output_dir = "data/output/qc-results"
+          os.makedirs(output_dir, exist_ok=True)
+
+          # Find the active batch record
+          bmr_files = glob.glob("data/output/batch_records/*_BMR.json")
+          if not bmr_files:
+              print("No batch records found")
+              exit(0)
+
+          latest_bmr = max(bmr_files, key=os.path.getmtime)
+          with open(latest_bmr) as f:
+              batch = json.load(f)
+
+          batch_number = batch["batch_number"]
+
+          # Standard CCP checks for solid dose manufacturing
+          # Values simulate realistic in-process results
+          random.seed(hash(batch_number) % 1000)
+
+          checks = [
+              {
+                  "check_id": "CCP-001",
+                  "step_id": "S002",
+                  "check_name": "Blend Uniformity",
+                  "parameter": "RSD (%)",
+                  "specification": "<= 5.0%",
+                  "lower_limit": None,
+                  "upper_limit": 5.0,
+                  "warning_limit": 4.0,
+                  "measured_value": round(random.uniform(1.5, 5.5), 2),
+                  "unit": "%",
+                  "performed_by": "QC-ANALYST-01",
+                  "performed_at": datetime.now().isoformat()
+              },
+              {
+                  "check_id": "CCP-002",
+                  "step_id": "S003",
+                  "check_name": "Moisture Content",
+                  "parameter": "LOD (%)",
+                  "specification": "<= 3.0%",
+                  "lower_limit": None,
+                  "upper_limit": 3.0,
+                  "warning_limit": 2.5,
+                  "measured_value": round(random.uniform(0.8, 3.3), 2),
+                  "unit": "%",
+                  "performed_by": "QC-ANALYST-01",
+                  "performed_at": datetime.now().isoformat()
+              },
+              {
+                  "check_id": "CCP-003",
+                  "step_id": "S004",
+                  "check_name": "Granule Particle Size D90",
+                  "parameter": "D90 (micron)",
+                  "specification": "200 - 400 micron",
+                  "lower_limit": 200,
+                  "upper_limit": 400,
+                  "warning_limit_low": 220,
+                  "warning_limit_high": 380,
+                  "measured_value": round(random.uniform(180, 420), 1),
+                  "unit": "micron",
+                  "performed_by": "QC-ANALYST-02",
+                  "performed_at": datetime.now().isoformat()
+              },
+              {
+                  "check_id": "CCP-004",
+                  "step_id": "S005",
+                  "check_name": "Capsule Fill Weight",
+                  "parameter": "Average fill weight (mg)",
+                  "specification": "500 mg ± 5%",
+                  "lower_limit": 475,
+                  "upper_limit": 525,
+                  "warning_limit_low": 480,
+                  "warning_limit_high": 520,
+                  "measured_value": round(random.uniform(465, 535), 1),
+                  "unit": "mg",
+                  "performed_by": "QC-ANALYST-02",
+                  "performed_at": datetime.now().isoformat()
+              },
+              {
+                  "check_id": "CCP-005",
+                  "step_id": "S005",
+                  "check_name": "Capsule Weight Variation",
+                  "parameter": "RSD of 10 capsules (%)",
+                  "specification": "<= 2.0%",
+                  "lower_limit": None,
+                  "upper_limit": 2.0,
+                  "warning_limit": 1.5,
+                  "measured_value": round(random.uniform(0.3, 2.3), 2),
+                  "unit": "%",
+                  "performed_by": "QC-ANALYST-02",
+                  "performed_at": datetime.now().isoformat()
+              }
+          ]
+
+          # Classify each result
+          for check in checks:
+              val = check["measured_value"]
+              upper = check.get("upper_limit")
+              lower = check.get("lower_limit")
+              warn_upper = check.get("warning_limit") or check.get("warning_limit_high")
+              warn_lower = check.get("warning_limit_low")
+
+              oos = False
+              warning = False
+
+              if upper is not None and val > upper:
+                  oos = True
+              if lower is not None and val < lower:
+                  oos = True
+              if not oos:
+                  if warn_upper is not None and val > warn_upper:
+                      warning = True
+                  if warn_lower is not None and val < warn_lower:
+                      warning = True
+
+              check["result_status"] = "oos" if oos else ("warning" if warning else "in-spec")
+
+          qc_data = {
+              "batch_number": batch_number,
+              "captured_at": datetime.now().isoformat(),
+              "checks": checks,
+              "oos_count": sum(1 for c in checks if c["result_status"] == "oos"),
+              "warning_count": sum(1 for c in checks if c["result_status"] == "warning"),
+              "in_spec_count": sum(1 for c in checks if c["result_status"] == "in-spec")
+          }
+
+          out_path = os.path.join(output_dir, f"{batch_number}_qc_raw.json")
+          with open(out_path, "w") as f:
+              json.dump(qc_data, f, indent=2)
+
+          print(f"QC checks captured for batch {batch_number}")
+          print(f"OOS: {qc_data['oos_count']}, Warning: {qc_data['warning_count']}, In-spec: {qc_data['in_spec_count']}")
+      cwd_mode: project_root
+      timeout_secs: 30
+
+  # ── Stage 4: Evaluate quality status — decision gate ──────────────────────
+  evaluate-quality-status:
+    mode: agent
+    agent: quality-checker
+    directive: |
+      Read the QC check results from data/output/qc-results/<batch_number>_qc_raw.json.
+      (Find the latest file by checking data/output/batch_log.jsonl)
+
+      Evaluate each CCP result against specifications and make a batch quality determination:
+
+      1. Review every CCP result (in-spec / warning / oos / missing)
+      2. Apply batch-level classification rules:
+         - in-spec: all CCPs pass with no OOS results
+         - minor-deviation: 1-2 warning-level results, no OOS; or minor procedural deviations only
+         - major-deviation: any OOS result detected, or critical step not completed
+         - reject: 3+ OOS results, or any safety-critical CCP failure, or batch contamination
+
+      3. Write QC summary to data/output/qc-results/<batch_number>_qc_summary.json with:
+         - batch_number
+         - overall_status (in-spec / minor-deviation / major-deviation / reject)
+         - ccp_results: array of each check with result_status
+         - failing_ccps: list of OOS check IDs
+         - warning_ccps: list of warning check IDs
+         - recommendation: text explanation of decision
+
+      4. Emit decision verdict matching overall_status exactly.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+    decision_contract:
+      required_fields:
+        - verdict
+        - reasoning
+        - batch_number
+        - oos_count
+        - warning_count
+      valid_verdicts:
+        - in-spec
+        - minor-deviation
+        - major-deviation
+        - reject
+
+  # ── Stage 5: Handle deviation ───────────────────────────────────────────────
+  handle-deviation:
+    mode: agent
+    agent: deviation-handler
+    directive: |
+      A deviation has been detected in the batch. Read the QC summary from
+      data/output/qc-results/<batch_number>_qc_summary.json to understand what failed.
+
+      Also read the batch record from data/output/batch_records/<batch_number>_BMR.json.
+
+      Based on the deviation severity (minor or major):
+
+      For MINOR deviations:
+      - Document each warning-level result formally
+      - Assess impact on product quality (likely acceptable with justification)
+      - Define immediate corrective actions
+      - Update batch status to "minor-deviation-documented"
+      - Write deviation report to data/output/deviations/<batch_number>_DEV_001.json
+      - Batch may proceed after documentation
+
+      For MAJOR deviations (OOS results):
+      - Place batch on HOLD immediately
+      - Update batch status to "on-hold-oos-investigation"
+      - Initiate OOS investigation:
+          Phase 1 (Lab error check): Was the measurement itself in error?
+          Phase 2 (Manufacturing): Was there a process failure?
+      - Perform root cause analysis
+      - Define CAPA actions
+      - Write OOS investigation report to data/output/deviations/<batch_number>_OOS_001.json
+      - Determine if batch can proceed after investigation or must be rejected
+
+      Update the batch record status field accordingly.
+      Log the deviation event to data/output/batch_log.jsonl.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ── Stage 6: Investigate rejection ─────────────────────────────────────────
+  investigate-rejection:
+    mode: agent
+    agent: deviation-handler
+    directive: |
+      The batch has been flagged for REJECTION due to critical quality failures.
+      This may be from initial QC evaluation (reject verdict) or from QP review.
+
+      Read all available batch data:
+      - data/output/batch_records/<batch_number>_BMR.json
+      - data/output/qc-results/<batch_number>_qc_summary.json
+      - Any existing deviation reports in data/output/deviations/
+
+      Perform a comprehensive rejection investigation:
+      1. Identify ALL root causes (not just the most obvious)
+      2. Assess the full scope: affected batches, affected products, affected time period
+      3. Evaluate whether any released product may be at risk (potential recall trigger)
+      4. Define comprehensive CAPA:
+         - Immediate actions (contain the problem)
+         - Root cause corrections (fix the cause)
+         - Systemic preventive actions (prevent recurrence)
+         - Effectiveness checks (verify CAPA worked)
+      5. Estimate financial impact (batch loss, investigation cost, CAPA cost)
+
+      Write full rejection report to data/output/deviations/<batch_number>_REJECTION.json.
+      Update batch status to "rejected" in the BMR file.
+      Log the rejection to data/output/batch_log.jsonl.
+
+      Write an executive summary of the rejection to data/output/deviations/<batch_number>_EXEC_SUMMARY.md.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ── Stage 7: Calculate yield and reconciliation ────────────────────────────
+  calculate-yield:
+    mode: command
+    directive: |
+      Calculate batch yield and perform material reconciliation using Python.
+      Reads the batch record and QC data to compute yield at each processing stage.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+    command:
+      program: python3
+      args:
+        - "-c"
+        - |
+          import json, os, glob
+          from datetime import datetime
+
+          output_dir = "data/output/yield"
+          os.makedirs(output_dir, exist_ok=True)
+
+          # Find active batch record
+          bmr_files = glob.glob("data/output/batch_records/*_BMR.json")
+          if not bmr_files:
+              print("No batch records found")
+              exit(0)
+
+          latest_bmr = max(bmr_files, key=os.path.getmtime)
+          with open(latest_bmr) as f:
+              batch = json.load(f)
+
+          batch_number = batch["batch_number"]
+          target_size = batch.get("target_batch_size_kg", 100.0)
+
+          # Yield calculation at each stage (realistic pharma values)
+          # In production, these would come from actual equipment readings
+          theoretical_yield = target_size * 1000  # Convert to grams
+
+          stages = [
+              {
+                  "stage": "Dispensing",
+                  "theoretical_input_g": theoretical_yield,
+                  "actual_output_g": theoretical_yield * 0.999,
+                  "stage_yield_pct": 99.9,
+                  "losses_g": theoretical_yield * 0.001,
+                  "loss_reason": "Dispensing dust, sampling"
+              },
+              {
+                  "stage": "Granulation",
+                  "theoretical_input_g": theoretical_yield * 0.999,
+                  "actual_output_g": theoretical_yield * 0.972,
+                  "stage_yield_pct": 97.3,
+                  "losses_g": theoretical_yield * 0.027,
+                  "loss_reason": "Moisture evaporation (LOD), equipment holdup, sampling"
+              },
+              {
+                  "stage": "Milling/Sizing",
+                  "theoretical_input_g": theoretical_yield * 0.972,
+                  "actual_output_g": theoretical_yield * 0.968,
+                  "stage_yield_pct": 99.6,
+                  "losses_g": theoretical_yield * 0.004,
+                  "loss_reason": "Fines, equipment holdup"
+              },
+              {
+                  "stage": "Blending",
+                  "theoretical_input_g": theoretical_yield * 0.968,
+                  "actual_output_g": theoretical_yield * 0.966,
+                  "stage_yield_pct": 99.8,
+                  "losses_g": theoretical_yield * 0.002,
+                  "loss_reason": "Blender wall holdup, sampling"
+              },
+              {
+                  "stage": "Encapsulation",
+                  "theoretical_input_g": theoretical_yield * 0.966,
+                  "actual_output_g": theoretical_yield * 0.952,
+                  "stage_yield_pct": 98.6,
+                  "losses_g": theoretical_yield * 0.014,
+                  "loss_reason": "Rejected capsules, startup waste, sampling"
+              }
+          ]
+
+          overall_yield_pct = round(
+              (stages[-1]["actual_output_g"] / theoretical_yield) * 100, 2
+          )
+
+          # Material reconciliation
+          reconciliation = {
+              "theoretical_yield_g": round(theoretical_yield, 2),
+              "actual_yield_g": round(stages[-1]["actual_output_g"], 2),
+              "total_losses_g": round(sum(s["losses_g"] for s in stages), 2),
+              "overall_yield_pct": overall_yield_pct,
+              "yield_within_spec": 90.0 <= overall_yield_pct <= 105.0,
+              "expected_range_pct": "90.0 - 105.0",
+              "reconciliation_status": "reconciled" if 90.0 <= overall_yield_pct <= 105.0 else "unreconciled",
+              "unaccounted_loss_g": 0.0  # All losses documented above
+          }
+
+          yield_report = {
+              "batch_number": batch_number,
+              "product_code": batch.get("product_code"),
+              "calculated_at": datetime.now().isoformat(),
+              "target_batch_size_kg": target_size,
+              "stages": stages,
+              "reconciliation": reconciliation
+          }
+
+          # Round all float values for readability
+          for stage in yield_report["stages"]:
+              for k, v in stage.items():
+                  if isinstance(v, float):
+                      stage[k] = round(v, 2)
+
+          out_path = os.path.join(output_dir, f"{batch_number}_yield.json")
+          with open(out_path, "w") as f:
+              json.dump(yield_report, f, indent=2)
+
+          status = reconciliation["reconciliation_status"]
+          print(f"Yield calculated for batch {batch_number}")
+          print(f"Overall yield: {overall_yield_pct}% | Status: {status}")
+          print(f"Report: {out_path}")
+      cwd_mode: project_root
+      timeout_secs: 60
+
+  # ── Stage 8: Perform release testing checklist ─────────────────────────────
+  perform-release-testing:
+    mode: agent
+    agent: quality-checker
+    directive: |
+      Perform the final release testing checklist for the batch.
+
+      Read the batch record, yield report, and any deviation reports:
+      - data/output/batch_records/<batch_number>_BMR.json
+      - data/output/yield/<batch_number>_yield.json
+      - data/output/deviations/ (any files for this batch)
+
+      Complete the release testing checklist:
+
+      1. Identity testing: confirm product identity (simulated result: PASS)
+      2. Assay / potency: API content within 95-105% of label claim
+      3. Content uniformity: per USP <905>, RSD < 6%
+      4. Dissolution: ≥ 80% dissolved at 30 minutes (Q = 80%)
+      5. Hardness / friability: within capsule specification
+      6. Microbial limits: TAMC < 1000 CFU/g, TYMC < 100 CFU/g
+      7. Heavy metals / elemental impurities: per ICH Q3D limits
+      8. Related substances / degradants: per product specification
+
+      For each test:
+      - test_name
+      - specification
+      - result (simulate a realistic result)
+      - pass_fail
+
+      Write the release testing results to:
+        data/output/release/<batch_number>_release_testing.json
+
+      If any test fails, clearly flag it. The QP will make the final release decision.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ── Stage 9: QP release decision ───────────────────────────────────────────
+  qp-release-decision:
+    mode: agent
+    agent: qp-reviewer
+    directive: |
+      Perform the final QP (Qualified Person) batch review and make the release decision.
+
+      Review the complete batch record package by reading:
+      1. data/output/batch_records/<batch_number>_BMR.json — batch manufacturing record
+      2. data/output/qc-results/<batch_number>_qc_summary.json — in-process QC
+      3. data/output/yield/<batch_number>_yield.json — yield and reconciliation
+      4. data/output/release/<batch_number>_release_testing.json — final release tests
+      5. data/output/deviations/ — any deviation or OOS investigation reports
+
+      Make a comprehensive release decision based on your review of ALL batch data.
+
+      Release decision verdicts:
+      - approved: all specifications met, batch cleared for release to market
+      - conditional: minor non-conformances with acceptable scientific justification,
+        batch released with documented conditions
+      - hold: additional testing, investigation, or information required
+      - reject: batch does not meet specifications and cannot be released
+
+      Write QP review to data/output/release/<batch_number>_QP_REVIEW.json including:
+      - batch_number, product_code, review_date
+      - verdict (one of the four above)
+      - review_summary: overall assessment
+      - findings: list of items reviewed with status
+      - conditions: (for conditional release) list of conditions
+      - rejection_reason: (for reject/hold) explanation
+      - qp_name: "Dr. QP Reviewer"
+      - signature_date: today's date
+
+      Log the release decision to data/output/batch_log.jsonl.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+    decision_contract:
+      required_fields:
+        - verdict
+        - reasoning
+        - batch_number
+        - release_decision
+      valid_verdicts:
+        - approved
+        - conditional
+        - hold
+        - reject
+
+  # ── Stage 10: Generate Certificate of Analysis ─────────────────────────────
+  generate-certificate-of-analysis:
+    mode: agent
+    agent: batch-reporter
+    directive: |
+      Generate the Certificate of Analysis (CoA) for the released batch.
+
+      Read all batch documentation:
+      - data/output/batch_records/<batch_number>_BMR.json
+      - data/output/release/<batch_number>_release_testing.json
+      - data/output/release/<batch_number>_QP_REVIEW.json
+      - data/output/yield/<batch_number>_yield.json
+
+      Generate a complete CoA in both Markdown and JSON formats:
+
+      **CoA Contents (ICH Q7 compliant):**
+      - Header: Product name, product code, batch number, manufacturing date, expiry date (24 months)
+      - Test results table with columns: Test | Method | Specification | Result | Status
+      - Raw material lot traceability summary
+      - Manufacturing site information
+      - Storage conditions (e.g., "Store below 25°C, protect from moisture")
+      - Release statement signed by QP
+      - CoA unique document number
+
+      Write:
+      - data/output/certificates/<batch_number>_CoA.md (formatted, human-readable)
+      - data/output/certificates/<batch_number>_CoA.json (structured data)
+
+      Also generate the batch genealogy tracing raw materials through to finished product.
+      Write to data/output/reports/<batch_number>_genealogy.json.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ── Stage 11: Generate batch summary report ────────────────────────────────
+  generate-batch-summary:
+    mode: agent
+    agent: batch-reporter
+    directive: |
+      Generate the batch summary report covering the complete batch lifecycle.
+
+      Read all available batch data from data/output/ for the current batch.
+
+      Produce a comprehensive batch summary report including:
+      1. **Batch Overview**: Product, batch number, dates, responsible parties
+      2. **Manufacturing Summary**: Steps completed, any issues encountered
+      3. **QC Performance**: All CCP results, pass/fail summary
+      4. **Yield Summary**: Stage-by-stage yield table, overall yield vs. target
+      5. **Deviation Summary**: List of deviations (if any) with disposition
+      6. **Release Testing**: Final test results table with pass/fail
+      7. **Release Decision**: QP verdict with reasoning
+      8. **Batch Disposition**: Approved / Conditional / Hold / Rejected
+      9. **Key Metrics**: Cycle time, yield efficiency, right-first-time status
+
+      Write the report to:
+        data/output/reports/<batch_number>_batch_summary.md
+
+      Update data/output/batch_log.jsonl with a "batch_completed" or "batch_rejected" entry.
+
+      If the batch was rejected or placed on hold, include CAPA tracking information.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ── Scheduled: Shift monitoring ────────────────────────────────────────────
+  shift-monitoring:
+    mode: agent
+    agent: quality-checker
+    directive: |
+      Perform shift-end monitoring review for all active batches.
+
+      Read data/output/batch_log.jsonl to find batches with status "in-progress" or "on-hold".
+      Read corresponding batch records and QC results.
+
+      Generate a shift monitoring report:
+      1. Active batches: batch number, product, current step, status
+      2. QC alerts: any CCPs that triggered warnings in this shift
+      3. Environmental monitoring: temperature/humidity within limits (simulated)
+      4. Equipment status: any equipment requiring calibration or maintenance
+      5. Operator coverage: steps completed this shift
+      6. Issues requiring escalation to next shift supervisor
+
+      Write shift report to:
+        data/output/reports/shift_report_<timestamp>.md
+
+      Alert format: [ALERT] for OOS, [WARNING] for trending towards OOS.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ── Scheduled: Daily production summary ────────────────────────────────────
+  daily-production-summary:
+    mode: agent
+    agent: batch-reporter
+    directive: |
+      Generate the daily production summary report.
+
+      Read data/output/batch_log.jsonl for all events from the past 24 hours.
+      Read corresponding batch records, QC summaries, and yield reports.
+
+      Compute daily KPIs:
+      - Batches initiated / completed / on-hold / rejected today
+      - Average batch yield % (vs. target range)
+      - Number of deviations raised (minor / major)
+      - Right-first-time rate (batches released without major deviations)
+      - Active batches in manufacturing queue
+
+      Write daily report to:
+        data/output/reports/daily_production_<YYYY-MM-DD>.md
+
+      Format with executive summary (3-4 bullets) at top for production manager.
+      Include any critical alerts requiring management attention.
+    capabilities:
+      mutates_state: true
+      writes_files: true
+
+  # ── Scheduled: Weekly quality review ───────────────────────────────────────
+  weekly-quality-review:
+    mode: agent
+    agent: batch-reporter
+    directive: |
+      Generate the weekly quality review report for management and QA.
+
+      Read all daily reports from data/output/reports/daily_production_*.md
+      from the past 7 days. Read all batch summaries and deviation reports.
+
+      Compile weekly quality metrics:
+      1. **Production Volume**: total batches, total kg produced
+      2. **Yield Performance**: weekly average yield, trend vs. prior weeks
+      3. **Quality Performance**:
+         - Deviation rate (deviations per 100 batches)
+         - OOS rate by test type
+         - CAPA open / closed count
+      4. **Release Performance**: batches released on-time, release cycle time
+      5. **Compliance Status**: any overdue CAPAs, regulatory commitments
+      6. **Trending Analysis**: parameters trending towards OOS (early warning)
+      7. **Recommendations**: top 3 quality improvement opportunities
+
+      Write to:
+        data/output/reports/weekly_quality_review_<YYYY-WNN>.md
+
+      Include ASCII trend charts for key metrics where useful.
+    capabilities:
+      mutates_state: true
+      writes_files: true

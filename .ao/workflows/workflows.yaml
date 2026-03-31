@@ -1,0 +1,75 @@
+default_workflow_ref: batch-record-pipeline
+
+workflows:
+  # Main workflow: full pharmaceutical batch record pipeline
+  - id: batch-record-pipeline
+    name: "Pharmaceutical Batch Record Pipeline"
+    description: >
+      End-to-end GMP batch record management — initialize from production order,
+      generate manufacturing steps from MBR template, capture in-process QC checks,
+      evaluate quality status, handle deviations, calculate yield and reconciliation,
+      perform release testing, QP release decision, generate Certificate of Analysis,
+      and produce batch summary report.
+    phases:
+      - initialize-batch-record
+      - generate-manufacturing-steps
+      - capture-qc-checks
+      - evaluate-quality-status:
+          on_verdict:
+            in-spec:
+              target: calculate-yield
+            reject:
+              target: investigate-rejection
+          max_rework_attempts: 2
+      - handle-deviation
+      - investigate-rejection
+      - calculate-yield
+      - perform-release-testing
+      - qp-release-decision:
+          on_verdict:
+            approved:
+              target: generate-certificate-of-analysis
+            conditional:
+              target: generate-certificate-of-analysis
+            hold:
+              target: generate-batch-summary
+            reject:
+              target: investigate-rejection
+          max_rework_attempts: 2
+      - generate-certificate-of-analysis
+      - generate-batch-summary
+    post_success:
+      merge:
+        strategy: squash
+        target_branch: main
+        create_pr: true
+        auto_merge: true
+        cleanup_worktree: true
+
+  # Shift monitoring workflow — triggered every 8 hours by schedule
+  - id: shift-monitoring-run
+    name: "Shift Monitoring Check"
+    description: >
+      Periodic shift-end monitoring of all active batches in manufacturing.
+      Reviews QC alerts, equipment status, and operator coverage.
+      Generates shift handover report for next shift supervisor.
+    phases:
+      - shift-monitoring
+
+  # Daily production summary — triggered every morning
+  - id: daily-summary-run
+    name: "Daily Production Summary"
+    description: >
+      Daily production summary aggregating batch events, yield performance,
+      deviation counts, and right-first-time rate. For production manager.
+    phases:
+      - daily-production-summary
+
+  # Weekly quality review — triggered Monday mornings
+  - id: weekly-quality-run
+    name: "Weekly Quality Review"
+    description: >
+      Comprehensive weekly quality review for QA management — yield trends,
+      deviation rates, CAPA status, OOS rates, and improvement recommendations.
+    phases:
+      - weekly-quality-review
